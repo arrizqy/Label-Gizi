@@ -334,17 +334,20 @@ Berikan ringkasan Bahasa Indonesia yang sangat mudah dipahami masyarakat awam (m
 
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: cleanMime,
-                data: imageBase64,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: cleanMime,
+                  data: imageBase64,
+                },
               },
-            },
-            { text: promptText },
-          ],
-        },
+              { text: promptText },
+            ],
+          },
+        ],
         config: {
           responseMimeType: 'application/json',
           responseSchema: {
