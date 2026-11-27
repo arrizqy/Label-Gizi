@@ -192,6 +192,12 @@ export const ScannerCatalogView: React.FC<ScannerCatalogViewProps> = ({
           hint: productHint.trim() || undefined,
         }),
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          'Layanan AI Pemindai membutuhkan server backend atau Netlify Functions dengan GEMINI_API_KEY.'
+        );
+      }
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Gagal menganalisis gambar label gizi.');

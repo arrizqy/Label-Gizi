@@ -124,7 +124,7 @@ export const DatabaseSheetsView: React.FC<DatabaseSheetsViewProps> = ({
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ url: sheetConfig.publicCsvUrl }),
           });
-          if (res.ok) {
+          if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
             const { csvText } = await res.json();
             const parsed = parseCsvToProducts(csvText);
             if (parsed.length > 0) {
@@ -283,6 +283,12 @@ export const DatabaseSheetsView: React.FC<DatabaseSheetsViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: publicCsvInput.trim() }),
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          'Endpoint proxy CSV publik tidak tersedia di host statis ini. Gunakan fitur Impor File CSV atau masuk dengan Google Sheets.'
+        );
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Gagal membaca spreadsheet publik.');
       const parsed = parseCsvToProducts(data.csvText);

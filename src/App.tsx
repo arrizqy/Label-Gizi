@@ -21,6 +21,21 @@ import {
 } from './types/nutrition';
 import { EDUCATION_LESSONS } from './data/seedData';
 import { googleSignIn, initAuth, logout } from './services/firebaseAuth';
+import {
+  LOCAL_STATE_STORAGE_KEY,
+  loadLocalState,
+  localDeleteConsumption,
+  localDeleteProduct,
+  localLogConsumption,
+  localSaveProduct,
+  localSaveQuizAttempt,
+  localSyncProducts,
+  localToggleLesson,
+  localUpdateGoals,
+  localUpdateReminders,
+  localUpdateSheetConfig,
+  saveLocalState,
+} from './services/localAppState';
 import { ScannerCatalogView } from './components/ScannerCatalogView';
 import { EducationView } from './components/EducationView';
 import { ActivityQuizView } from './components/ActivityQuizView';
@@ -52,38 +67,72 @@ export default function App() {
   const [activeToast, setActiveToast] = useState<{ title: string; message: string } | null>(null);
   const firedRemindersRef = useRef<Set<string>>(new Set());
 
-  const fetchInitialState = useCallback(async () => {
-    try {
-      const res = await fetch('/api/state');
-      if (!res.ok) throw new Error('Gagal memuat data aplikasi.');
-      const data = (await res.json()) as AppStatePayload;
-      setAppState(data);
-      setLoadError(null);
-    } catch (err: unknown) {
-      setLoadError(err instanceof Error ? err.message : 'Gagal terhubung ke server.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const backendModeRef = useRef<'server' | 'local'>('local');
+  const eventSourceRef = useRef<EventSource | null>(null);
 
-  useEffect(() => {
-    fetchInitialState();
-
-    // Real-time SSE sync subscription
+  const subscribeServerEvents = useCallback(() => {
+    if (eventSourceRef.current) return;
     const eventSource = new EventSource('/api/events');
     eventSource.addEventListener('state-updated', (event: MessageEvent) => {
       try {
         const payload = JSON.parse(event.data);
         if (payload?.state) {
-          setAppState(payload.state as AppStatePayload);
+          const nextState = payload.state as AppStatePayload;
+          setAppState(nextState);
+          saveLocalState(nextState);
         }
       } catch {
         // Ignore malformed event frame
       }
     });
+    eventSourceRef.current = eventSource;
+  }, []);
+
+  const fetchInitialState = useCallback(async () => {
+    try {
+      const res = await fetch('/api/state', { headers: { Accept: 'application/json' } });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = (await res.json()) as AppStatePayload;
+        if (data && Array.isArray(data.products)) {
+          backendModeRef.current = 'server';
+          setAppState(data);
+          saveLocalState(data);
+          subscribeServerEvents();
+          setLoadError(null);
+          return;
+        }
+      }
+    } catch {
+      // Static hosting (e.g. Netlify) or offline mode: fall through to local persistent state
+    }
+
+    backendModeRef.current = 'local';
+    const localData = loadLocalState();
+    setAppState(localData);
+    setLoadError(null);
+  }, [subscribeServerEvents]);
+
+  useEffect(() => {
+    let mounted = true;
+    fetchInitialState().finally(() => {
+      if (mounted) setLoading(false);
+    });
+
+    const handleStorageSync = (e: StorageEvent) => {
+      if (e.key === LOCAL_STATE_STORAGE_KEY && backendModeRef.current === 'local') {
+        setAppState(loadLocalState());
+      }
+    };
+    window.addEventListener('storage', handleStorageSync);
 
     return () => {
-      eventSource.close();
+      mounted = false;
+      window.removeEventListener('storage', handleStorageSync);
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
+      }
     };
   }, [fetchInitialState]);
 
@@ -168,6 +217,41 @@ export default function App() {
     setGoogleAccessToken(null);
   };
 
+  const getCurrentStateSnapshot = useCallback(
+    (): AppStatePayload => appState ?? loadLocalState(),
+    [appState]
+  );
+
+  const tryServerMutation = useCallback(
+    async <T,>(url: string, method: 'POST' | 'PUT' | 'DELETE', body?: unknown): Promise<T | null> => {
+      if (backendModeRef.current !== 'server') return null;
+      try {
+        const res = await fetch(url, {
+          method,
+          headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          backendModeRef.current = 'local';
+          return null;
+        }
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Gagal menyimpan perubahan.');
+        }
+        return data as T;
+      } catch (err) {
+        if (err instanceof TypeError) {
+          backendModeRef.current = 'local';
+          return null;
+        }
+        throw err;
+      }
+    },
+    []
+  );
+
   const handleLogConsumption = async (payload: {
     productId: string;
     productName: string;
@@ -178,42 +262,62 @@ export default function App() {
     servingsConsumed: number;
     mealSlot: MealSlot;
   }) => {
-    const res = await fetch('/api/consumption', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Gagal mencatat konsumsi.');
-    if (data.state) setAppState(data.state);
+    const serverRes = await tryServerMutation<{ state?: AppStatePayload }>(
+      '/api/consumption',
+      'POST',
+      payload
+    );
+    if (serverRes?.state) {
+      setAppState(serverRes.state);
+      saveLocalState(serverRes.state);
+      return;
+    }
+    const next = localLogConsumption(getCurrentStateSnapshot(), payload);
+    setAppState(next);
   };
 
   const handleDeleteConsumption = async (id: string) => {
-    const res = await fetch(`/api/consumption/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
-    const data = await res.json();
-    if (res.ok && data.state) setAppState(data.state);
+    const serverRes = await tryServerMutation<{ state?: AppStatePayload }>(
+      `/api/consumption/${encodeURIComponent(id)}`,
+      'DELETE'
+    );
+    if (serverRes?.state) {
+      setAppState(serverRes.state);
+      saveLocalState(serverRes.state);
+      return;
+    }
+    const next = localDeleteConsumption(getCurrentStateSnapshot(), id);
+    setAppState(next);
   };
 
   const handleSaveProduct = async (product: Partial<ProductItem>): Promise<ProductItem> => {
-    const res = await fetch('/api/products', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(product),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Gagal menyimpan produk.');
-    if (data.state) setAppState(data.state);
-    return data.product as ProductItem;
+    const serverRes = await tryServerMutation<{ product: ProductItem; state?: AppStatePayload }>(
+      '/api/products',
+      'POST',
+      product
+    );
+    if (serverRes?.state) {
+      setAppState(serverRes.state);
+      saveLocalState(serverRes.state);
+      return serverRes.product;
+    }
+    const localRes = localSaveProduct(getCurrentStateSnapshot(), product);
+    setAppState(localRes.state);
+    return localRes.product;
   };
 
   const handleDeleteProduct = async (id: string) => {
-    const res = await fetch(`/api/products/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
-    const data = await res.json();
-    if (res.ok && data.state) setAppState(data.state);
+    const serverRes = await tryServerMutation<{ state?: AppStatePayload }>(
+      `/api/products/${encodeURIComponent(id)}`,
+      'DELETE'
+    );
+    if (serverRes?.state) {
+      setAppState(serverRes.state);
+      saveLocalState(serverRes.state);
+      return;
+    }
+    const next = localDeleteProduct(getCurrentStateSnapshot(), id);
+    setAppState(next);
   };
 
   const handleSyncProducts = useCallback(
@@ -222,56 +326,81 @@ export default function App() {
       mode: 'replace' | 'merge',
       sheetConfig?: Partial<SheetConnectionConfig>
     ) => {
-      const res = await fetch('/api/products/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ products, mode, sheetConfig }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Gagal menyinkronkan produk.');
-      if (data.state) setAppState(data.state);
+      const serverRes = await tryServerMutation<{ state?: AppStatePayload }>(
+        '/api/products/sync',
+        'POST',
+        { products, mode, sheetConfig }
+      );
+      if (serverRes?.state) {
+        setAppState(serverRes.state);
+        saveLocalState(serverRes.state);
+        return;
+      }
+      setAppState((prev) =>
+        localSyncProducts(prev ?? loadLocalState(), products, mode, sheetConfig)
+      );
     },
-    []
+    [tryServerMutation]
   );
 
   const handleUpdateSheetConfig = async (config: SheetConnectionConfig) => {
-    const res = await fetch('/api/sheet-config', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(config),
-    });
-    const data = await res.json();
-    if (res.ok && data.state) setAppState(data.state);
+    const serverRes = await tryServerMutation<{ state?: AppStatePayload }>(
+      '/api/sheet-config',
+      'PUT',
+      config
+    );
+    if (serverRes?.state) {
+      setAppState(serverRes.state);
+      saveLocalState(serverRes.state);
+      return;
+    }
+    const next = localUpdateSheetConfig(getCurrentStateSnapshot(), config);
+    setAppState(next);
   };
 
   const handleUpdateGoals = async (goals: DailyGoals) => {
-    const res = await fetch('/api/goals', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(goals),
-    });
-    const data = await res.json();
-    if (res.ok && data.state) setAppState(data.state);
+    const serverRes = await tryServerMutation<{ state?: AppStatePayload }>(
+      '/api/goals',
+      'PUT',
+      goals
+    );
+    if (serverRes?.state) {
+      setAppState(serverRes.state);
+      saveLocalState(serverRes.state);
+      return;
+    }
+    const next = localUpdateGoals(getCurrentStateSnapshot(), goals);
+    setAppState(next);
   };
 
   const handleUpdateReminders = async (reminders: ReminderItem[]) => {
-    const res = await fetch('/api/reminders', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reminders }),
-    });
-    const data = await res.json();
-    if (res.ok && data.state) setAppState(data.state);
+    const serverRes = await tryServerMutation<{ state?: AppStatePayload }>(
+      '/api/reminders',
+      'PUT',
+      { reminders }
+    );
+    if (serverRes?.state) {
+      setAppState(serverRes.state);
+      saveLocalState(serverRes.state);
+      return;
+    }
+    const next = localUpdateReminders(getCurrentStateSnapshot(), reminders);
+    setAppState(next);
   };
 
   const handleToggleLesson = async (lessonId: string) => {
-    const res = await fetch('/api/lessons/toggle', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lessonId }),
-    });
-    const data = await res.json();
-    if (res.ok && data.state) setAppState(data.state);
+    const serverRes = await tryServerMutation<{ state?: AppStatePayload }>(
+      '/api/lessons/toggle',
+      'POST',
+      { lessonId }
+    );
+    if (serverRes?.state) {
+      setAppState(serverRes.state);
+      saveLocalState(serverRes.state);
+      return;
+    }
+    const next = localToggleLesson(getCurrentStateSnapshot(), lessonId);
+    setAppState(next);
   };
 
   const handleSaveQuizAttempt = async (payload: {
@@ -279,13 +408,18 @@ export default function App() {
     totalQuestions: number;
     weakTopics: string[];
   }) => {
-    const res = await fetch('/api/quiz-attempts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (res.ok && data.state) setAppState(data.state);
+    const serverRes = await tryServerMutation<{ state?: AppStatePayload }>(
+      '/api/quiz-attempts',
+      'POST',
+      payload
+    );
+    if (serverRes?.state) {
+      setAppState(serverRes.state);
+      saveLocalState(serverRes.state);
+      return;
+    }
+    const next = localSaveQuizAttempt(getCurrentStateSnapshot(), payload);
+    setAppState(next);
   };
 
   const navigateTab = (tab: string) => {

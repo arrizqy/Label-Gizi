@@ -1,0 +1,19 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+  functions = "netlify/functions"
+
+[[redirects]]
+  from = "/api/analyze-label"
+  to = "/.netlify/functions/analyze-label"
+  status = 200
+
+[[redirects]]
+  from = "/api/sheets/fetch-public-csv"
+  to = "/.netlify/functions/fetch-public-csv"
+  status = 200
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

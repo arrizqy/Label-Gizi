@@ -8,8 +8,13 @@ import {
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
+let auth: ReturnType<typeof getAuth> | null = null;
+try {
+  const app = initializeApp(firebaseConfig);
+  auth = getAuth(app);
+} catch {
+  auth = null;
+}
 
 const provider = new GoogleAuthProvider();
 // Least-privilege scope for reading and updating Google Sheets product database
@@ -25,6 +30,10 @@ export const initAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
   onAuthFailure?: (user: User | null) => void
 ) => {
+  if (!auth) {
+    onAuthFailure?.(null);
+    return () => {};
+  }
   return onAuthStateChanged(auth, (user: User | null) => {
     if (user) {
       if (cachedAccessToken) {
@@ -44,6 +53,9 @@ export const googleSignIn = async (): Promise<{
   user: User;
   accessToken: string;
 }> => {
+  if (!auth) {
+    throw new Error('Autentikasi Google belum tersedia di lingkungan ini.');
+  }
   try {
     isSigningIn = true;
     const result = await signInWithPopup(auth, provider);
@@ -68,5 +80,7 @@ export const clearAccessToken = (): void => {
 
 export const logout = async (): Promise<void> => {
   cachedAccessToken = null;
-  await auth.signOut();
+  if (auth) {
+    await auth.signOut();
+  }
 };
