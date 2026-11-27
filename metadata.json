@@ -1,0 +1,6 @@
+{
+  "name": "LabelCerdas — Edukasi Label Gizi & Analisis Kesehatan",
+  "description": "Aplikasi edukasi label gizi makanan kemasan dengan pemindai kamera AI, food grading A-E, aktivitas pemahaman, pengingat harian, riwayat konsumsi personal, dan sinkronisasi database Google Sheets real-time.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
